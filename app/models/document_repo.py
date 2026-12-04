@@ -15,7 +15,6 @@ _PUBLIC_COLUMNS = ["id", "filename", "file_type", "size_bytes", "status", "stage
 _ORIGINAL_FLAGS = "(file_base64 IS NOT NULL OR cloud_public_id IS NOT NULL) AS original_available, (file_removed_at IS NOT NULL) AS original_removed"
 _TERMINAL = ("completed", "needs_review", "failed", "rejected")
 
-_file_cache: Dict[str, Dict[str, Any]] = {}
 _history_store: Dict[str, List[Dict[str, Any]]] = {}
 
 
@@ -51,18 +50,6 @@ def get_document_file(doc_id: str) -> Optional[Dict[str, Any]]:
         except Exception as exc:
             logger.error(f"Could not fetch {doc_id} from Cloudinary: {exc}")
     return None
-
-
-def cache_file(doc_id: str, content: bytes, mimetype: str, filename: str):
-    _file_cache[doc_id] = {
-        "bytes": content,
-        "mimetype": mimetype,
-        "filename": filename,
-    }
-
-
-def get_cached_file(doc_id: str) -> Optional[Dict[str, Any]]:
-    return _file_cache.get(doc_id)
 
 
 def save_document(doc: Dict[str, Any]) -> Dict[str, Any]:
@@ -195,8 +182,10 @@ def list_documents(q: Optional[str] = None, status: Optional[str] = None, limit:
                 _add_timing(doc)
                 cur.execute("SELECT * FROM extraction_results WHERE document_id = %s ORDER BY id DESC LIMIT 1;", (doc["id"],))
                 r = cur.fetchone()
-                doc["invoice_count"] = 1 if r else 0
-                doc["needs_review"] = r.get("needs_review", False) if r else False
+                cur.execute("SELECT count(*) AS n, COALESCE(bool_or(needs_review AND NOT reviewed), false) AS pending FROM extraction_results WHERE document_id = %s;", (doc["id"],))
+                agg = cur.fetchone()
+                doc["invoice_count"] = int(agg["n"] or 0)
+                doc["needs_review"] = bool(agg["pending"])
                 doc["confidence"] = float(r["overall_confidence"]) if r and r.get("overall_confidence") is not None else None
                 doc["summary"] = {
                     "invoice_number": r.get("invoice_number") if r else None,
@@ -233,7 +222,6 @@ def release_original(doc_id: str) -> bool:
                     return False
             cur.execute("UPDATE documents SET file_base64 = NULL, cloud_public_id = NULL, file_removed_at = NOW() WHERE id = %s;", (doc_id,))
             conn.commit()
-            _file_cache.pop(doc_id, None)
             return True
     except Exception as exc:
         conn.rollback()
@@ -268,7 +256,6 @@ def delete_document(doc_id: str) -> bool:
             cur.execute("DELETE FROM processing_history WHERE document_id = %s;", (doc_id,))
             cur.execute("DELETE FROM documents WHERE id = %s;", (doc_id,))
             conn.commit()
-            _file_cache.pop(doc_id, None)
             _history_store.pop(doc_id, None)
             from app.services import cloud_storage
             for cid in cloud_ids:
@@ -292,7 +279,6 @@ def delete_all_documents() -> bool:
             cur.execute("DELETE FROM processing_history;")
             cur.execute("DELETE FROM documents;")
             conn.commit()
-            _file_cache.clear()
             _history_store.clear()
             from app.services import cloud_storage
             for cid in cloud_ids:
@@ -385,6 +371,10 @@ def get_stats() -> Dict[str, Any]:
             conf_row = cur.fetchone()
             avg_conf = float(conf_row["avg_conf"]) if conf_row and conf_row.get("avg_conf") is not None else 0.0
 
+            cur.execute("SELECT AVG(EXTRACT(EPOCH FROM (updated_at - created_at)) * 1000) AS ms FROM documents WHERE status IN ('completed', 'needs_review');")
+            ms_row = cur.fetchone()
+            avg_ms = int(ms_row["ms"]) if ms_row and ms_row.get("ms") is not None else None
+
             completed_count = counts.get("completed", 0)
             completed_pct = round((completed_count / total * 100), 1) if total > 0 else 0.0
 
@@ -396,7 +386,9 @@ def get_stats() -> Dict[str, Any]:
                     "processing": counts.get("processing", 0),
                     "queued": counts.get("queued", 0),
                     "failed": counts.get("failed", 0),
+                    "rejected": counts.get("rejected", 0),
                 },
+                "avg_processing_ms": avg_ms,
                 "completed_percentage": completed_pct,
                 "open_review_items": review_count,
                 "avg_confidence": avg_conf,
