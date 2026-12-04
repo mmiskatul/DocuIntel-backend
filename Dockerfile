@@ -1,28 +1,39 @@
-# --- Stage 1: Build ---
-FROM node:20-alpine AS builder
+# ==============================================================================
+# DocuIntel Unified FastAPI Backend Dockerfile
+# Optimized for Python 3.11 Slim, Render, Docker Compose, and Cloud Run
+# ==============================================================================
 
+FROM python:3.11-slim
+
+# Prevent writing .pyc files and enable unbuffered console logs
+ENV PYTHONDONTWRITEBYTECODE=1
+ENV PYTHONUNBUFFERED=1
+ENV PORT=8000
+
+# Set container working directory
 WORKDIR /app
 
-COPY package*.json tsconfig*.json ./
-RUN npm ci
+# Install minimal OS dependencies for PyMuPDF, Pillow, and PostgreSQL
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    curl \
+    libpq-dev \
+    gcc \
+    && rm -rf /var/lib/apt/lists/*
 
-COPY src ./src
-RUN npm run build
+# Install Python dependencies first for optimal Docker layer caching
+COPY requirements.txt .
+RUN pip install --no-cache-dir --upgrade pip && \
+    pip install --no-cache-dir -r requirements.txt
 
-# --- Stage 2: Production Runner ---
-FROM node:20-alpine AS runner
+# Copy application source code
+COPY . .
 
-WORKDIR /app
-
-ENV NODE_ENV=production \
-    PORT=8000
-
-COPY package*.json ./
-RUN npm ci --only=production
-
-COPY --from=builder /app/dist ./dist
-
+# Expose port (default 8000, compatible with dynamic $PORT on Render)
 EXPOSE 8000
 
-CMD ["node", "dist/main"]
+# Container healthcheck
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD curl -f http://localhost:${PORT}/health || exit 1
 
+# Start the FastAPI server with uvicorn (pointing to app.main:app)
+CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}"]
