@@ -202,6 +202,7 @@ curl -H "X-API-Key: $KEY" "http://localhost:8000/api/v1/search/rag?q=Which+suppl
 | `DELETE /documents/{id}` | Delete a document, its data and its stored original. |
 | `GET /search?q=&mode=&limit=` | Keyword, semantic or hybrid search. |
 | `GET /search/rag?q=` | Answer a question from the documents, with citations. |
+| `POST /search/chat` | Chat search: `{"message": "...", "previous": null}`. Picks exact or partial ID lookup, filter, calculation, full-text, meaning search or a written answer. Send back the returned `plan` as `previous` for follow-ups. |
 | `GET /stats` | Counts by status, average processing time. |
 
 ---
