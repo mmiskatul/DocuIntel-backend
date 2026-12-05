@@ -22,7 +22,7 @@ from app.models.document_repo import (
 )
 from app.models.result_repo import get_extraction_results, save_extraction_result
 from app.schemas.document import BatchApproveRequest, ApproveRequest
-from app.config import ALLOWED_EXTENSIONS, MAX_FILES_PER_REQUEST, MAX_UPLOAD_MB
+from app.config import ALLOWED_EXTENSIONS, MAX_FILES_PER_REQUEST, MAX_REQUEST_MB, MAX_UPLOAD_MB
 from app.models.result_repo import append_result_issue, mark_results_reviewed
 from app.services.cross_verify import cross_verify
 from app.services import cloud_storage
@@ -122,6 +122,7 @@ async def upload_documents(
 
     # 1. Validate and read everything first, so a bad file rejects the request before anything is stored
     prepared = []
+    total_bytes = 0
     for file in files:
         name = (file.filename or "").replace("\\", "/").split("/")[-1]
         if not name.lower().endswith(ALLOWED_EXTENSIONS):
@@ -133,6 +134,11 @@ async def upload_documents(
             raise HTTPException(status_code=400, detail=f"'{name}' could not be read from the request.")
         if len(content) > MAX_UPLOAD_MB * 1024 * 1024:
             raise HTTPException(status_code=413, detail=f"'{name}' exceeds the {MAX_UPLOAD_MB} MB limit.")
+        total_bytes += len(content)
+        if total_bytes > MAX_REQUEST_MB * 1024 * 1024:
+            raise HTTPException(status_code=413, detail=f"The files together exceed the {MAX_REQUEST_MB} MB limit per upload.")
+        if content.startswith((b"MZ\x90\x00", b"\x7fELF", b"#!/")):
+            raise HTTPException(status_code=415, detail=f"'{name}' is a program or script, not a document.")
         mime = file.content_type or ("application/pdf" if name.lower().endswith(".pdf") else "application/octet-stream")
         prepared.append((str(uuid.uuid4()), name, content, mime))
 
@@ -309,10 +315,11 @@ def get_document_processing_status(doc_id: str):
 def stream_document_file(doc_id: str):
     """Streams the raw original document file (PDF or raster image)."""
     stored = _original_or_error(doc_id)
+    safe_name = "".join(c for c in stored["filename"] if c.isascii() and c.isprintable() and c not in '"\\') or "document"
     return Response(
         content=stored["bytes"],
         media_type=stored["mimetype"],
-        headers={"Content-Disposition": f'inline; filename="{stored["filename"]}"'},
+        headers={"Content-Disposition": f'inline; filename="{safe_name}"'},
     )
 
 

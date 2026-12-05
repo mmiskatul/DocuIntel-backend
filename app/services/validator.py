@@ -310,6 +310,14 @@ def validate_document_data(
                 details={"expected": expected_total, "actual": tot_f, "diff": diff_total},
             ))
 
+    if extracted.get("extraction_truncated"):
+        issues.append(ValidationIssue(
+            code="DOCUMENT_TRUNCATED",
+            severity="error",
+            field="document",
+            message="The document is too long to be read completely; check the line items and totals against the original.",
+        ))
+
     # ==========================================================================
     # 5. FLAG RECORDS REQUIRING MANUAL REVIEW
     # ==========================================================================

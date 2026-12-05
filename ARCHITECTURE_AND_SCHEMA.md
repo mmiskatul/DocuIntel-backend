@@ -152,7 +152,7 @@ sequenceDiagram
 | **Several invoices in one PDF** | The text is split at each printed invoice number, and every invoice is extracted and validated on its own (up to `MAX_INVOICES_PER_DOCUMENT`). |
 | **Corrupt or empty** | A specific error is recorded and the status becomes `failed`. The worker never crashes. |
 
-**Extraction.** The text of each invoice (its first 6,000 and last 4,000 characters by default) goes to GPT-4o-mini with a structured-output schema. Every field defaults to `null`, the prompt forbids guessing, and numbers are returned as plain floats. The result is a JSON object with the invoice number, date, supplier, customer, subtotal, tax, total, currency and line items. The full prompts are in the README.
+**Extraction.** The whole text of each invoice (long ones in parts of 8,000 characters, whose results are merged) goes to GPT-4o-mini with a structured-output schema. Every field defaults to `null`, the prompt forbids guessing, and numbers are returned as plain floats. The result is a JSON object with the invoice number, date, supplier, customer, subtotal, tax, total, currency and line items. The full prompts are in the README.
 
 **Result shape** (`extraction_results.data`, JSONB): the header fields, `line_items[]`, `issues[]` (validation findings), `raw_text`, and for bundles and ledgers `page_range` and `source`.
 

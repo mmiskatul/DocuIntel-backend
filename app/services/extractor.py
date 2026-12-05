@@ -2,14 +2,18 @@
 import io
 import json
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional, Tuple
 from pydantic import BaseModel, Field
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_openai import ChatOpenAI
 
-from app.config import OPENAI_API_KEY, MAX_OCR_PAGES, EXTRACT_HEAD_CHARS, EXTRACT_TAIL_CHARS
+from app.config import (
+    OPENAI_API_KEY, MAX_OCR_PAGES, OCR_PAGE_WORKERS, EXTRACT_CHUNK_CHARS, MAX_EXTRACT_CHUNKS, EXTRACTION_PARALLELISM,
+)
 from app.services.pdf_parser import parse_pdf
-from app.services.vision_ocr import ocr_image
+from app.services.segmenter import split_pages
+from app.services.vision_ocr import ocr_image, get_ocr_meta, reset_ocr_meta, merge_ocr_meta
 
 logger = logging.getLogger("docuintel.services.extractor")
 
@@ -146,6 +150,78 @@ extraction_chain = EXTRACTION_PROMPT | structured_extractor
 # Robust Multi-Format Text Extraction
 # ==============================================================================
 
+def _ocr_page(png: bytes) -> Tuple[str, Dict[str, Any]]:
+    """OCR of one page on a worker thread. A page that cannot be read is marked, so the document gets reviewed."""
+    reset_ocr_meta()
+    try:
+        text = ocr_image(png)
+    except Exception as exc:
+        logger.warning(f"OCR failed for one page: {exc}")
+        return "[illegible]", get_ocr_meta()
+    return (text or "").strip(), get_ocr_meta()
+
+
+def _ocr_pages(count: int, render) -> List[str]:
+    """OCRs pages 0..count-1. Pages are rendered here (PyMuPDF and Pillow are not thread-safe) one small batch at a
+    time, so memory stays flat however long the document is; only the OCR itself runs in parallel."""
+    workers = max(1, OCR_PAGE_WORKERS)
+    texts: List[str] = []
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for start in range(0, count, workers * 2):
+            images = [render(i) for i in range(start, min(count, start + workers * 2))]
+            for text, meta in pool.map(_ocr_page, images):
+                texts.append(text)
+                merge_ocr_meta(meta)  # the pipeline reads OCR quality from the calling thread
+    return texts
+
+
+def _ocr_scanned_pdf_pages(file_bytes: bytes, digital_text: str, filename: str) -> str:
+    """OCRs every page that has no digital text but does carry an image: fully scanned PDFs and mixed ones."""
+    import pymupdf
+    digital = {p["page"]: p["text"] for p in split_pages(digital_text)}
+    with pymupdf.open(stream=file_bytes, filetype="pdf") as doc:
+        fully_scanned = len(digital_text.strip()) < 40
+        scanned = [i for i in range(len(doc))
+                   if len(digital.get(i + 1, "")) < 40 and (fully_scanned or doc[i].get_images())]
+        if not scanned:
+            return digital_text
+        todo, skipped = scanned[:MAX_OCR_PAGES], scanned[MAX_OCR_PAGES:]
+        logger.info(f"Running OCR on {len(todo)} scanned page(s) of '{filename}'.")
+        texts = _ocr_pages(len(todo), lambda n: doc[todo[n]].get_pixmap(dpi=150).tobytes("png"))
+
+    for index, text in zip(todo, texts):
+        if text:
+            digital[index + 1] = text
+    if not any(digital.values()):
+        return ""
+    if skipped:  # never drop pages silently: the marker sends the document to review
+        digital[skipped[0] + 1] = f"[illegible] {len(skipped)} scanned page(s) were not read (limit of {MAX_OCR_PAGES})."
+    return "\n\n".join(f"--- Page {n} ---\n{digital[n]}" for n in sorted(digital) if digital[n])
+
+
+def _ocr_tiff(file_bytes: bytes) -> Tuple[str, int]:
+    """A TIFF may hold many pages (fax and scanner output); each one is read."""
+    from PIL import Image
+    try:
+        img = Image.open(io.BytesIO(file_bytes))
+        frames = getattr(img, "n_frames", 1)
+    except Exception:
+        frames = 1  # let the OCR step report what is wrong with the file
+    if frames <= 1:
+        return ocr_image(file_bytes), 1
+
+    def render(i: int) -> bytes:
+        img.seek(i)
+        out = io.BytesIO()
+        img.convert("RGB").save(out, format="PNG")
+        return out.getvalue()
+
+    texts = _ocr_pages(min(frames, MAX_OCR_PAGES), render)
+    if frames > MAX_OCR_PAGES:
+        texts.append(f"[illegible] {frames - MAX_OCR_PAGES} page(s) were not read (limit of {MAX_OCR_PAGES}).")
+    return "\n\n".join(f"--- Page {i + 1} ---\n{t}" for i, t in enumerate(texts) if t), frames
+
+
 def extract_raw_text(file_bytes: bytes, filename: str) -> Tuple[str, int]:
     """
     Robust text extraction engine that handles:
@@ -165,30 +241,18 @@ def extract_raw_text(file_bytes: bytes, filename: str) -> Tuple[str, int]:
     if lower.endswith(".pdf"):
         text, page_count = parse_pdf(file_bytes)
 
-        # Scanned PDF check: digital text is absent or near-empty
-        if len(text.strip()) < 40 and page_count > 0:
-            logger.info(f"Digital text absent in '{filename}'. Executing multi-page vision OCR across {page_count} page(s)...")
-            import pymupdf
-            try:
-                doc = pymupdf.open(stream=file_bytes, filetype="pdf")
-                scanned_pages = []
-                max_pages = min(len(doc), MAX_OCR_PAGES)
-                for page_idx in range(max_pages):
-                    pix = doc[page_idx].get_pixmap(dpi=150)
-                    page_ocr = ocr_image(pix.tobytes("png"))
-                    if page_ocr and page_ocr.strip():
-                        scanned_pages.append(f"--- Page {page_idx + 1} ---\n{page_ocr.strip()}")
-
-                if scanned_pages:
-                    text = "\n\n".join(scanned_pages)
-                    page_count = len(doc)
-            except Exception as ocr_err:
-                logger.warning(f"PDF multi-page OCR fallback notice: {ocr_err}")
-                if not text:
-                    raise ValueError(f"Unable to parse or OCR scanned PDF '{filename}': {ocr_err}")
+        try:
+            text = _ocr_scanned_pdf_pages(file_bytes, text, filename)
+        except Exception as ocr_err:
+            logger.warning(f"PDF OCR failed for '{filename}': {ocr_err}")
+            if not text:
+                raise ValueError(f"Unable to parse or OCR scanned PDF '{filename}': {ocr_err}")
 
     # 2. Image Handling
-    elif lower.endswith((".png", ".jpg", ".jpeg", ".tif", ".tiff", ".webp")):
+    elif lower.endswith((".tif", ".tiff")):
+        text, page_count = _ocr_tiff(file_bytes)
+
+    elif lower.endswith((".png", ".jpg", ".jpeg", ".webp")):
         text = ocr_image(file_bytes)
         page_count = 1
 
@@ -215,13 +279,61 @@ def extract_raw_text(file_bytes: bytes, filename: str) -> Tuple[str, int]:
 # LangChain Structured Extraction Execution with Strict Format Validation
 # ==============================================================================
 
-def _llm_window(text: str) -> str:
-    """Head + tail of long documents: headers/parties are at the start, totals at the end."""
-    limit = EXTRACT_HEAD_CHARS + EXTRACT_TAIL_CHARS
-    if len(text) <= limit:
-        return text
-    omitted = len(text) - limit
-    return f"{text[:EXTRACT_HEAD_CHARS]}\n\n[... {omitted} characters omitted ...]\n\n{text[-EXTRACT_TAIL_CHARS:]}"
+def _split_chunks(text: str, size: int) -> List[str]:
+    """Cuts a long text into parts of at most `size` characters, at line ends so a table row is not cut in two.
+    The parts do not overlap (no line item is counted twice) and together hold the whole text."""
+    chunks, current, length = [], [], 0
+    for line in text.splitlines(keepends=True):
+        for piece in (line[i:i + size] for i in range(0, len(line), size)):
+            if current and length + len(piece) > size:
+                chunks.append("".join(current))
+                current, length = [], 0
+            current.append(piece)
+            length += len(piece)
+    if current:
+        chunks.append("".join(current))
+    return chunks or [text]
+
+
+def _invoke_extraction(text: str, filename: str) -> Dict[str, Any]:
+    return extraction_chain.invoke({"filename": filename, "text": text}).model_dump()
+
+
+def _merge_parts(parts: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """One result from the parts of a long invoice: names and identifiers come from the first part that has them,
+    amounts from the last (totals are printed at the end), line items from all parts in order."""
+    merged = dict(parts[0])
+    for key in ("invoice_number", "invoice_date", "supplier_name", "customer_name", "due_date"):
+        merged[key] = next((p[key] for p in parts if p.get(key) not in (None, "")), None)
+    for key in ("subtotal", "tax", "total"):
+        merged[key] = next((p[key] for p in reversed(parts) if p.get(key) is not None), None)
+    merged["line_items"] = [item for p in parts for item in (p.get("line_items") or [])]
+    return merged
+
+
+def _extract_whole_document(text: str, filename: str) -> Dict[str, Any]:
+    """Sends the complete text to the model, in several calls when it is long."""
+    if len(text) <= EXTRACT_CHUNK_CHARS:
+        return _invoke_extraction(text, filename)
+
+    chunks = _split_chunks(text, EXTRACT_CHUNK_CHARS)
+    total = len(chunks)
+
+    def read(index: int) -> Dict[str, Any]:
+        note = (f"{filename} (part {index + 1} of {total} of ONE long document; extract only what this part states, "
+                "including every line item row; leave anything not in this part null)")
+        return _invoke_extraction(chunks[index], note)
+
+    first = read(0)
+    if not first.get("is_supported_format", True):
+        return first  # not a billing document: do not pay for reading the rest
+    rest = list(range(1, min(total, MAX_EXTRACT_CHUNKS)))
+    with ThreadPoolExecutor(max_workers=max(1, EXTRACTION_PARALLELISM)) as pool:
+        parts = [first] + list(pool.map(read, rest))
+    merged = _merge_parts(parts)
+    if total > MAX_EXTRACT_CHUNKS:
+        merged["extraction_truncated"] = True
+    return merged
 
 
 def extract_structured_fields(text: str, filename: str) -> Dict[str, Any]:
@@ -232,12 +344,8 @@ def extract_structured_fields(text: str, filename: str) -> Dict[str, Any]:
     Handles missing or uncertain values cleanly as null without inventing values.
     """
     try:
-        # Run LangChain LCEL Extraction Chain
-        result: DocumentExtractionSchema = extraction_chain.invoke({
-            "filename": filename,
-            "text": _llm_window(text),
-        })
-        extracted = result.model_dump()
+        # Run LangChain LCEL Extraction Chain (long documents are read in parts)
+        extracted = _extract_whole_document(text, filename)
     except Exception as exc:
         logger.error(f"LangChain structured extraction error: {exc}")
         # Never fabricate values when the model fails: surface the failure so the job can be retried.

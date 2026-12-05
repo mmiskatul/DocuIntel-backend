@@ -104,6 +104,19 @@ def _record(engine: str, confidence, low: bool):
     m["low_confidence"] = m["low_confidence"] or low
 
 
+def merge_ocr_meta(other: dict):
+    """Adds the OCR facts gathered on a worker thread to this thread's."""
+    if not hasattr(_meta, "value"):
+        reset_ocr_meta()
+    m = _meta.value
+    m["pages"] += other.get("pages", 0)
+    if other.get("engine"):
+        m["engine"] = other["engine"] if m["engine"] in (None, other["engine"]) else "mixed"
+    if other.get("confidence") is not None:
+        m["confidence"] = other["confidence"] if m["confidence"] is None else min(m["confidence"], other["confidence"])
+    m["low_confidence"] = m["low_confidence"] or other.get("low_confidence", False)
+
+
 def ocr_image(image_bytes: bytes) -> str:
     """Local OCR first (fast, private, with real confidence); vision-LLM fallback when the local read is unsure."""
     if not image_bytes:

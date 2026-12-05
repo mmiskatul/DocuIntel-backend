@@ -19,10 +19,17 @@ MAX_FILES_PER_REQUEST = int(os.getenv("MAX_FILES_PER_REQUEST", "50"))
 ALLOWED_EXTENSIONS = (".pdf", ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".webp", ".xlsx", ".xls", ".csv")
 
 # Large-document handling
-MAX_OCR_PAGES = int(os.getenv("MAX_OCR_PAGES", "100"))
-EXTRACT_HEAD_CHARS = int(os.getenv("EXTRACT_HEAD_CHARS", "6000"))
-EXTRACT_TAIL_CHARS = int(os.getenv("EXTRACT_TAIL_CHARS", "4000"))
+MAX_OCR_PAGES = int(os.getenv("MAX_OCR_PAGES", "1000"))
+OCR_PAGE_WORKERS = int(os.getenv("OCR_PAGE_WORKERS", "2"))  # scanned pages read side by side
+# A long invoice is read in parts of this many characters, so nothing in the middle is left out.
+EXTRACT_CHUNK_CHARS = int(os.getenv("EXTRACT_CHUNK_CHARS", "8000"))
+MAX_EXTRACT_CHUNKS = int(os.getenv("MAX_EXTRACT_CHUNKS", "200"))
 MAX_INDEX_CHUNKS = int(os.getenv("MAX_INDEX_CHUNKS", "200"))
+
+# Rate limits, per client address and per server process (0 turns a limit off)
+RATE_LIMIT_PER_MINUTE = int(os.getenv("RATE_LIMIT_PER_MINUTE", "600"))
+AUTH_FAILURES_PER_MINUTE = int(os.getenv("AUTH_FAILURES_PER_MINUTE", "20"))
+MAX_REQUEST_MB = int(os.getenv("MAX_REQUEST_MB", "500"))  # all files of one upload together
 
 # Security & workers
 API_KEY = os.getenv("API_KEY", "")  # when set, every /api request must send it (X-API-Key or Bearer)

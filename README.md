@@ -154,10 +154,13 @@ Set in `.env` (see [`.env.example`](.env.example)). Only the first three are req
 | `DB_POOL_MAX` / `DB_POOL_WAIT_SECONDS` | `12` / `30` | Database connections, and how long a request waits for a free one. |
 | `OCR_ENGINE` | `auto` | `auto`: local OCR first, vision model if unsure. `local`: never call the LLM for OCR. `vision`: LLM only. |
 | `OCR_MIN_CONFIDENCE` | `0.80` | Below this local OCR confidence, the vision model re-reads the page. |
-| `MAX_OCR_PAGES` | `100` | Page cap for scanned documents. |
+| `MAX_OCR_PAGES` | `1000` | Page cap for scanned documents. Unread pages are reported and the document is sent to review. |
+| `OCR_PAGE_WORKERS` | `2` | Scanned pages read in parallel inside one document. |
 | `MAX_INDEX_CHUNKS` | `200` | Cap on text chunks embedded per document. |
 | `MAX_INVOICES_PER_DOCUMENT` | `500` | Cap on invoices split out of one file. |
-| `EXTRACT_HEAD_CHARS` / `EXTRACT_TAIL_CHARS` | `6000` / `4000` | How much of each invoice's text the LLM reads (start and end). |
+| `EXTRACT_CHUNK_CHARS` / `MAX_EXTRACT_CHUNKS` | `8000` / `200` | A long invoice is read completely, in parts of this size. |
+| `RATE_LIMIT_PER_MINUTE` / `AUTH_FAILURES_PER_MINUTE` | `600` / `20` | Requests, and wrong-key attempts, per client address and server process. |
+| `MAX_REQUEST_MB` | `500` | Size of all files in one upload together. |
 | `STALE_JOB_SECONDS` | `120` | A job with no heartbeat for this long is re-queued. |
 
 ---
@@ -273,13 +276,16 @@ the sample small, so this is not a claim about real-world accuracy.
 - **Secrets:** only in `.env`, which is git-ignored. The repository history has been scanned and contains no credentials.
 - **Stored originals:** Cloudinary assets are `authenticated` (no public URL) and are fetched with signed URLs. They are deleted on approval.
 
-Not included: per-user accounts and roles, rate limiting, and content-based file-type detection. A single shared key is the access control.
+- **Rate limits:** per client address, with a stricter one for wrong keys. They are kept in memory, so each server process counts on its own. Behind the website proxy all users share one address.
+- **Hardening:** a total upload size limit, programs and scripts refused whatever their extension, `nosniff` headers, and an unprivileged Docker user.
+
+Not included: per-user accounts and roles, and full content-based file-type detection. A single shared key is the access control.
 
 ---
 
 ## Known limitations
 
-- **Scanned documents are capped at 100 OCR pages** (`MAX_OCR_PAGES`). A 1,000-page *digital* PDF is fine; a 1,000-page *scanned* one was not tested.
+- **Scanned documents are read up to 1,000 pages** (`MAX_OCR_PAGES`). A real 1,000-page scan has not been timed; at about 0.6 s per page it would take several minutes or more, and unsure pages add vision-model calls. The semantic index still covers at most `MAX_INDEX_CHUNKS` (200) chunks per document.
 - **No load test.** Throughput was exercised with three parallel workers only. The queue is designed to be safe with several server processes, which was verified with concurrent recovery sweeps but not with two real servers.
 - **Small evaluation set.** Poor-quality scans are the weakest area (their line items are often misaligned, sometimes without a flag); the system flags unreliable reads for review rather than trusting them.
 - **Redis/BullMQ is not used** (see the design decisions above).

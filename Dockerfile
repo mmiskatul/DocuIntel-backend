@@ -30,6 +30,10 @@ RUN pip install --no-cache-dir --upgrade pip && \
 # Copy application source code
 COPY . .
 
+# Run as an unprivileged user
+RUN useradd --create-home --uid 10001 appuser && chown -R appuser /app
+USER appuser
+
 # Expose port (default 8000, compatible with dynamic $PORT on Render)
 EXPOSE 8000
 

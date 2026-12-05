@@ -179,7 +179,7 @@ The list endpoint returned 33 documents in 21 KB (it previously returned every s
 ## 6. Scale check
 
 A 1000-page digital PDF (0.41 MB) is parsed to text in **0.09 s**. A 4-page, 3-invoice bundle was split into 3 results (continuation page attached to the right invoice).
-The LLM receives the first 6 000 + last 4 000 characters of each invoice (configurable), OCR covers up to 100 scanned pages, up to 200 chunks are embedded in batches.
+Changed after these measurements: the LLM now reads each invoice completely, in parts of 8 000 characters, and OCR covers up to 1 000 scanned pages (neither has been re-measured on real documents). Up to 200 chunks are embedded in batches.
 A full 1000-page *scanned* PDF was **not** run.
 
 ## 7. Limitations (read before relying on the numbers)

@@ -42,6 +42,15 @@ app = FastAPI(
 # Error handling is registered first so it sits inside CORS: failures still return JSON with CORS headers
 register_error_handling(app)
 
+
+@app.middleware("http")
+async def security_headers(request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    return response
+
+
 # CORS middleware allowing Next.js frontend
 app.add_middleware(
     CORSMiddleware,

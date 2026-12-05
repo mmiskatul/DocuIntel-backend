@@ -52,14 +52,6 @@ class _DownChain:
         raise RuntimeError("llm down")
 
 
-def test_llm_window_keeps_head_and_tail():
-    long_text = "HEAD" + "x" * 50000 + "TAIL-TOTAL 999"
-    w = extractor._llm_window(long_text)
-    assert w.startswith("HEAD") and w.endswith("TAIL-TOTAL 999") and "omitted" in w
-    assert len(w) < 11000
-    assert extractor._llm_window("short") == "short"
-
-
 def test_extraction_failure_never_invents_values(monkeypatch):
     monkeypatch.setattr(extractor, "extraction_chain", _DownChain())
     with pytest.raises(RuntimeError):
